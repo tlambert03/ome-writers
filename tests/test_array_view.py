@@ -9,8 +9,12 @@ import numpy as np
 import pytest
 
 from ome_writers import AcquisitionSettings, Dimension, Position, create_stream
-from ome_writers._frame_encoder import frame_generator, validate_encoded_frame_values
-from tests._utils import wait_for_frames
+from tests._utils import (
+    assert_frames_equal,
+    expected_positions,
+    numbered_frame,
+    wait_until_written,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,16 +66,15 @@ def test_array_view(tmp_path: Path, dim_order: str, any_backend: str) -> None:
 
     expected_frames = settings.num_frames or 1
 
-    frames = frame_generator(settings)
     with create_stream(settings) as stream:
         view = stream.view(dynamic_shape=False)
-        for i, frame in enumerate(frames):
-            stream.append(frame)
+        for i in range(expected_frames):
+            stream.append(numbered_frame(i, (NY, NX), "uint16"))
 
             # halfway through...
             if expected_frames > 20 and i == (expected_frames // 2):
                 # we should be able to see early frames,
-                wait_for_frames(stream._backend, expected_count=1)
+                wait_until_written(stream, 1)
                 first_idx = (0,) * (view.ndim - 2)
                 first_frame = view[first_idx]
                 assert not np.allclose(first_frame, 0)
@@ -99,19 +102,16 @@ def test_array_view(tmp_path: Path, dim_order: str, any_backend: str) -> None:
     assert arr.shape == view.shape == settings.shape
     assert arr.dtype == view.dtype == settings.dtype
 
-    # Get dimension names in acquisition order (view order),
-    # excluding position and spatial dims
-    expected_names = [d.name for d in settings.index_dimensions]
-    # test_position_slicing:
+    # every frame is where it was acquired (the view is in acquisition order)
+    expected = expected_positions(settings)
     if (pos_ax := settings.position_dimension_index) is not None:
         # Take first index of all non-xy dims, except slice all positions
         index = tuple(slice(None) if i == pos_ax else 0 for i in range(non_xy_dims))
         result = view[index]
         assert result.shape == (NP, NY, NX)
-
-        for pos_idx in range(NP):
-            ary = np.take(arr, pos_idx, axis=settings.position_dimension_index)
-            validate_encoded_frame_values(ary, expected_names, pos_idx=pos_idx)
+        assert_frames_equal(arr, np.stack(expected, axis=pos_ax))
+    else:
+        assert_frames_equal(arr, expected[0])
 
     assert stream.closed
 

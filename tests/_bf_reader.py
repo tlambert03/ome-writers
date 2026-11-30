@@ -87,7 +87,7 @@ def read_core_meta_with_bioformats(path: str) -> CoreMeta:
 
 
 def read_series_with_bioformats(path: str) -> tuple[str, list[np.ndarray]]:
-    """Return the reader class name and the planes of every series in `path`."""
+    """Return the reader class name and every series in `path`, as TCZYX arrays."""
     ImageReader = jimport("loci.formats.ImageReader")
     reader = ImageReader()
     reader.setMetadataStore(ome_xml_service().createOMEXMLMetadata())
@@ -97,12 +97,14 @@ def read_series_with_bioformats(path: str) -> tuple[str, list[np.ndarray]]:
     for s in range(reader.getSeriesCount()):
         reader.setSeries(s)
         dtype = pixtype2dtype(reader.getPixelType(), reader.isLittleEndian())
-        shape = (reader.getSizeY(), reader.getSizeX())
-        planes = [
-            np.frombuffer(bytes(reader.openBytes(i)), dtype).reshape(shape)
-            for i in range(reader.getImageCount())
-        ]
-        series.append(np.stack(planes))
+        sizes = (reader.getSizeT(), reader.getSizeC(), reader.getSizeZ())
+        frame_shape = (reader.getSizeY(), reader.getSizeX())
+        array = np.zeros((*sizes, *frame_shape), dtype)
+        for i in range(reader.getImageCount()):
+            z, c, t = reader.getZCTCoords(i)
+            plane = np.frombuffer(bytes(reader.openBytes(i)), dtype)
+            array[t, c, z] = plane.reshape(frame_shape)
+        series.append(array)
 
     reader_class = reader.getReader().getClass().getSimpleName()
     reader.close()

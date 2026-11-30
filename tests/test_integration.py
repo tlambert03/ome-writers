@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-import time
+import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import Mock
 
 import numpy as np
@@ -21,19 +21,28 @@ from ome_writers import (
     Plate,
     Position,
     _memory,
-    _stream,
     create_stream,
 )
-from ome_writers._frame_encoder import validate_encoded_frame_values, write_encoded_data
-from tests._utils import read_array_data
+from tests._utils import (
+    EXT,
+    assert_frames_equal,
+    expected_positions,
+    frame_numbers,
+    new_settings,
+    read_array_data,
+    write_frames,
+)
 
 if TYPE_CHECKING:
+    from types import ModuleType
+
     from ome_writers._schema import BackendName
 
-BACKEND_TO_EXT = {b.name: f".{b.format.replace('-', '.')}" for b in _stream.BACKENDS}
 # NOTES:
 # - All root_paths will be replaced with temporary directories during testing.
 D = Dimension  # alias, for brevity
+# Cases that every backend must store the same way. What only OME-TIFF has
+# (multi-file modes, early stops, compression) is in `test_tiff_pixels.py`.
 CASES = [
     AcquisitionSettings(
         root_path="tmp",
@@ -59,7 +68,7 @@ CASES = [
             D(name="c", count=3, type="channel"),
             D(name="z", count=4, type="space", scale=5),
             D(name="y", count=128, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=128, chunk_size=64, type="space", scale=0.1),
+            D(name="x", count=192, chunk_size=64, type="space", scale=0.1),
         ],
         dtype="uint16",
     ),
@@ -74,7 +83,7 @@ CASES = [
             D(name="z", count=4, type="space", scale=5),
             D(name="c", count=3, type="channel"),
             D(name="y", count=128, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=128, chunk_size=64, type="space", scale=0.1),
+            D(name="x", count=192, chunk_size=64, type="space", scale=0.1),
         ],
         dtype="uint16",
     ),
@@ -85,7 +94,7 @@ CASES = [
             D(name="p", type="position", coords=["Pos0", "Pos1"]),
             D(name="z", count=3, type="space"),
             D(name="y", count=128, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=128, chunk_size=64, type="space", scale=0.1),
+            D(name="x", count=192, chunk_size=64, type="space", scale=0.1),
         ],
         dtype="uint16",
     ),
@@ -96,7 +105,7 @@ CASES = [
             D(name="t", count=3, type="time"),
             D(name="p", type="position", coords=["Pos0", "Pos1"]),
             D(name="y", count=128, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=128, chunk_size=64, type="space", scale=0.1),
+            D(name="x", count=192, chunk_size=64, type="space", scale=0.1),
         ],
         dtype="uint16",
     ),
@@ -117,7 +126,7 @@ CASES = [
             D(name="c", count=2, chunk_size=1, type="channel"),
             D(name="z", count=4, chunk_size=1, type="space"),
             D(name="y", count=128, chunk_size=64, type="space"),
-            D(name="x", count=128, chunk_size=64, type="space"),
+            D(name="x", count=192, chunk_size=64, type="space"),
         ],
         dtype="uint16",
         plate=Plate(
@@ -134,7 +143,7 @@ CASES = [
             D(name="c", count=2, type="channel"),
             D(name="z", count=3, type="space"),
             D(name="y", count=128, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=128, chunk_size=64, type="space", scale=0.1),
+            D(name="x", count=192, chunk_size=64, type="space", scale=0.1),
         ],
         dtype="uint16",
     ),
@@ -244,10 +253,21 @@ def _name_case(case: AcquisitionSettings) -> str:
     return f"{plate_str}{dim_names}-{case.dtype}"
 
 
-UNBOUNDED_FRAME_COUNT = 2  # number of frames to write for unbounded dimensions
+UNBOUNDED_FRAME_COUNT = 2  # outer indices to write for unbounded dimensions
 
-StorageIdxToFrame: TypeAlias = dict[tuple[int, ...], int]
-FrameExpectation: TypeAlias = dict[int, StorageIdxToFrame]
+
+def _write_case(
+    case: AcquisitionSettings, backend: str, tmp_path: Path, *, storage_order: bool
+) -> tuple[AcquisitionSettings, list[np.ndarray]]:
+    """Write every frame of `case`; return its settings and the expected positions."""
+    # Use model_copy to avoid cached_property contamination across tests
+    settings = case.model_copy(deep=True)
+    settings.root_path = str(tmp_path / f"output{EXT[backend]}")
+    settings.format = backend  # type: ignore
+    inner = math.prod(d.count or 1 for d in settings.dimensions[1:-2])
+    n_frames = settings.num_frames or UNBOUNDED_FRAME_COUNT * inner
+    write_frames(settings, n_frames)
+    return settings, expected_positions(settings, n_frames, storage_order=storage_order)
 
 
 @pytest.mark.parametrize("case", CASES, ids=_name_case)
@@ -256,21 +276,26 @@ def test_cases(
     any_backend: BackendName | Literal["auto"],
     tmp_path: Path,
 ) -> None:
-    # Use model_copy to avoid cached_property contamination across tests
-    settings = case.model_copy(deep=True)
-    settings.root_path = str(tmp_path / f"output{BACKEND_TO_EXT[any_backend]}")
-    settings.format = any_backend  # type: ignore
-
-    # -------------- Write out all frames --------------
-
-    write_encoded_data(settings, real_unbounded_count=UNBOUNDED_FRAME_COUNT)
-
-    if settings.format.name == "ome-tiff":
-        _assert_valid_ome_tiff(settings)
+    """Every backend stores each appended frame where it belongs."""
+    is_tiff = EXT[any_backend].endswith("tiff")
+    settings, expected = _write_case(
+        case, any_backend, tmp_path, storage_order=not is_tiff
+    )
+    if is_tiff:
+        pytest.importorskip("tests._tiff").assert_valid_ome_tiff(settings, expected)
     elif settings.format.name == "ome-zarr":
-        _assert_valid_ome_zarr(settings)
-    elif settings.format.name == "scratch":
-        _assert_valid_scratch(settings)
+        _assert_valid_ome_zarr(settings, expected)
+    else:
+        _assert_valid_scratch(settings, expected)
+
+
+@pytest.mark.parametrize("case", CASES, ids=_name_case)
+def test_cases_bioformats(
+    case: AcquisitionSettings, tiff_backend: str, bf: ModuleType, tmp_path: Path
+) -> None:
+    """Bio-Formats reads each appended frame where it belongs."""
+    settings, expected = _write_case(case, tiff_backend, tmp_path, storage_order=False)
+    pytest.importorskip("tests._tiff").assert_bioformats_reads(bf, settings, expected)
 
 
 @pytest.mark.parametrize("fmt", ["tiff", "zarr"])
@@ -306,49 +331,54 @@ def test_auto_backend(tmp_path: Path, fmt: str) -> None:
     assert dest.is_dir() == (fmt == "zarr")
 
 
+def _tree(root: Path) -> dict[str, tuple[int, bytes | None]]:
+    """Return the modification time and contents of all that is at or under `root`."""
+    return {
+        str(p.relative_to(root)): (
+            p.stat().st_mtime_ns,
+            None if p.is_dir() else p.read_bytes(),
+        )
+        for p in [root, *sorted(root.rglob("*"))]
+    }
+
+
 def test_overwrite_safety(tmp_path: Path, any_backend: str) -> None:
-    """Test that attempting to overwrite existing files raises an error."""
-    root_path = tmp_path / f"output{BACKEND_TO_EXT[any_backend]}"
-    settings = AcquisitionSettings(
-        root_path=str(root_path),
-        dimensions=[
-            D(name="z", count=2, type="space"),
-            D(name="y", count=64, chunk_size=64, type="space", scale=0.1),
-            D(name="x", count=64, chunk_size=64, type="space", scale=0.1),
-        ],
-        dtype="uint16",
-        format=any_backend,
-    )
+    """Existing data can't be overwritten, unless `overwrite=True`."""
+    root_path = tmp_path / f"output{EXT[any_backend]}"
+    settings = new_settings(root_path, any_backend, z=2)
+    write_frames(settings)
+    if root_path.is_dir():
+        (root_path / "old_file").touch()
 
-    # First write should succeed
-    with create_stream(settings) as stream:
-        for _ in range(2):
-            stream.append(np.empty((64, 64), dtype=settings.dtype))
-
-    # grab snapshot of tree complete tree-structure for later comparison
-    root_mtime = root_path.stat().st_mtime
-
-    # Second write should fail due to existing data
     with pytest.raises(FileExistsError):
-        with create_stream(settings) as stream:
-            for _ in range(2):
-                stream.append(np.empty((64, 64), dtype=settings.dtype))
+        create_stream(settings)
 
-    assert root_path.stat().st_mtime == root_mtime, (
-        "Directory modification time changed despite failed overwrite"
-    )
-
-    time.sleep(0.2)  # ensure mtime difference on Windows
-    # add back overwrite=True to settings and verify it works
     settings = settings.model_copy(update={"overwrite": True})
     with create_stream(settings) as stream:
         for _ in range(2):
-            stream.append(np.empty((64, 64), dtype=settings.dtype))
+            stream.append(np.ones((6, 8), dtype=settings.dtype))
+    assert np.all(read_array_data(root_path) == 1)
+    assert not (root_path / "old_file").exists(), "overwrite=True left an old file"
 
-    new_stamp = root_path.stat().st_mtime
-    assert new_stamp > root_mtime, (
-        "Directory modification time not updated on overwrite"
-    )
+
+def test_refused_overwrite_leaves_data(
+    tmp_path: Path, any_backend: str, request: pytest.FixtureRequest
+) -> None:
+    """A refused overwrite doesn't change any file that is there."""
+    if any_backend == "scratch":
+        reason = "bug: it empties manifest.json and frame_metadata.jsonl"
+        marker = pytest.mark.xfail(raises=AssertionError, reason=reason, strict=True)
+        request.applymarker(marker)
+    root_path = tmp_path / f"output{EXT[any_backend]}"
+    settings = new_settings(root_path, any_backend, z=2)
+    write_frames(settings)
+    before = _tree(root_path)
+
+    with pytest.raises(FileExistsError):
+        create_stream(settings)
+    after = _tree(root_path)
+    assert sorted(after) == sorted(before), "files were added or removed"
+    assert [name for name in before if after[name] != before[name]] == [], "changed"
 
 
 @pytest.mark.parametrize("avail_mem", [2_000_000_000, 100_000_000_000])
@@ -397,37 +427,6 @@ class ArrayData:
     shards: tuple[int, ...] | None = None
 
 
-def _extract_tifffile(path: Path, storage_dims: list[D]) -> ArrayData:
-    """Extract array metadata and data using tifffile."""
-    import ome_types
-    import tifffile
-
-    ome_metadata = ome_types.from_tiff(path)
-    assert ome_metadata and ome_metadata.images, f"Invalid OME metadata: {path}"
-
-    pixels = ome_metadata.images[0].pixels
-    # Verify dimension order (OME has fastest-varying on right, storage on left)
-    expected_order = "".join(d.name.upper() for d in reversed(storage_dims))
-    assert pixels.dimension_order.value.startswith(expected_order)
-
-    ome_dims = {
-        "T": pixels.size_t,
-        "C": pixels.size_c,
-        "Z": pixels.size_z,
-        "Y": pixels.size_y,
-        "X": pixels.size_x,
-    }
-    shape = tuple(ome_dims[d.name.upper()] for d in storage_dims)
-    chunks = tuple(d.chunk_size or 1 for d in storage_dims)
-
-    return ArrayData(
-        shape=shape,
-        dtype=pixels.type.numpy_dtype,
-        chunks=chunks,
-        data=tifffile.imread(path),
-    )
-
-
 def _extract_zarr(group: yaozarrs.ZarrGroup, array_path: Path) -> ArrayData:
     """Extract array metadata directly from the zarr.json and array zarr/tensorstore."""
     # https://zarr-specs.readthedocs.io/en/latest/v3/core/index.html
@@ -461,10 +460,9 @@ def _extract_zarr(group: yaozarrs.ZarrGroup, array_path: Path) -> ArrayData:
 
 
 def _assert_array_valid(
-    extracted: ArrayData, storage_dims: list[D], expected_dtype: str, pos_idx: int
+    extracted: ArrayData, storage_dims: list[D], expected: np.ndarray
 ) -> None:
     """Validate extracted array data against expected dimensions."""
-    expected_shape = tuple(d.count or UNBOUNDED_FRAME_COUNT for d in storage_dims)
     expected_chunks = tuple(d.chunk_size or 1 for d in storage_dims)
     expected_names = [d.name for d in storage_dims]
 
@@ -475,144 +473,21 @@ def _assert_array_valid(
             (d.chunk_size or 1) * (d.shard_size_chunks or 1) for d in storage_dims
         )
 
-    assert extracted.shape == expected_shape
-    assert extracted.dtype == np.dtype(expected_dtype)
+    assert extracted.shape == expected.shape
+    assert extracted.dtype == expected.dtype
     assert extracted.chunks == expected_chunks
-    if extracted.dimension_names is not None:
-        assert extracted.dimension_names == expected_names
+    assert extracted.dimension_names == expected_names
     # Only check shards if both expected and actually extracted
-    # (TIFF doesn't support sharding, so extracted.shards will be None for TIFF)
     if expected_shards is not None and extracted.shards is not None:
         assert extracted.shards == expected_shards, (
             f"Expected shards {expected_shards}, got {extracted.shards}"
         )
-
-    validate_encoded_frame_values(extracted.data, expected_names[:-2], pos_idx)
-
-
-def _assert_valid_ome_tiff(case: AcquisitionSettings) -> None:
-    try:
-        import ome_types  # noqa: F401
-        import tifffile  # noqa: F401
-    except ImportError:
-        pytest.skip("ome-types and tifffile are required for OME-TIFF validation")
-
-    num_pos = len(case.positions)
-    if num_pos == 1:
-        paths = [Path(case.output_path)]
-    else:
-        # Multi-position: output_path is a directory, files are inside it
-        output_dir = Path(case.output_path)
-        paths = [
-            output_dir / f"{output_dir.name}_p{i:03d}{case.format.suffix}"
-            for i in range(num_pos)
-        ]
-
-    dims = case.array_storage_dimensions
-    for i, path in enumerate(paths):
-        assert path.exists()
-        _assert_array_valid(_extract_tifffile(path, dims), dims, case.dtype, i)
-
-    _assert_bioformats_reads_ome_tiff(case)
+    assert_frames_equal(extracted.data, expected)
 
 
-def _assert_bioformats_reads_ome_tiff(case: AcquisitionSettings) -> None:
-    # Test that bioformats can read the generated OME-TIFF correctly
-    try:
-        from tests._bf_reader import read_core_meta_with_bioformats
-    except ImportError:
-        return
-
-    dims = {
-        d.name: d.count or UNBOUNDED_FRAME_COUNT for d in case.array_storage_dimensions
-    }
-    for array in Path(case.output_path).parent.glob("*.ome.tiff"):
-        meta = read_core_meta_with_bioformats(str(array))
-        # if this is 'Tagged Image File Format', it means Bio-Formats failed
-        # to read the OME-TIFF correctly and fell back to generic TIFF
-        assert meta.format_name == "OME-TIFF"
-        assert meta.reader_class == "OMETiffReader"
-
-        # check sizes
-        assert meta.size_t == dims.get("t", 1)
-        assert meta.size_c == dims.get("c", 1)
-        assert meta.size_z == dims.get("z", 1)
-        assert meta.size_y == dims.get("y", 1)
-        assert meta.size_x == dims.get("x", 1)
-        assert meta.dtype == np.dtype(case.dtype)
-
-
-@pytest.mark.parametrize("mode", ["redundant", "master-tiff", "companion-file"])
-def test_bioformats_reads_multi_file_ome_tiff(tmp_path: Path, mode: str) -> None:
-    """Bio-Formats reads every position from any file of a multi-file dataset."""
-    bf_reader = pytest.importorskip("tests._bf_reader")
-
-    settings = AcquisitionSettings(
-        root_path=tmp_path / "test.ome.tiff",
-        dimensions=[
-            Dimension(name="p", type="position", coords=["A", "B"]),
-            Dimension(name="t", count=2, type="time"),
-            Dimension(name="c", count=2, type="channel"),
-            Dimension(name="y", count=8, type="space"),
-            Dimension(name="x", count=8, type="space"),
-        ],
-        dtype="uint16",
-        format={"name": "ome-tiff", "multi_file_metadata": mode},
-    )
-    with create_stream(settings) as stream:
-        for i in range(8):
-            stream.append(np.full((8, 8), i, dtype="uint16"))
-
-    # BinaryOnly stubs point to the file holding the full OME-XML
-    for path in sorted(Path(settings.output_path).iterdir()):
-        reader_class, series = bf_reader.read_series_with_bioformats(str(path))
-        assert reader_class == "OMETiffReader", path.name
-        assert len(series) == 2
-        for p, planes in enumerate(series):
-            assert [plane.max() for plane in planes] == [4 * p + i for i in range(4)]
-
-
-T, C, Z = (
-    Dimension(name=n, count=c, type=k)
-    for n, c, k in [("t", None, "time"), ("c", 2, "channel"), ("z", 3, "space")]
-)
-P = Dimension(name="p", type="position", coords=["A", "B"])
-
-
-@pytest.mark.parametrize(
-    ("dims", "n_frames", "expected"),
-    [
-        ([T, C], 3, [[1, 2, 3, 0]]),
-        ([T, Z], 4, [[1, 2, 3, 4, 0, 0]]),
-        ([T, C, Z], 8, [[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]]),
-        ([T, P, C], 7, [[1, 2, 5, 6], [3, 4, 7, 0]]),
-    ],
-)
-def test_bioformats_reads_partial_last_timepoint(
-    tmp_path: Path, dims: list[Dimension], n_frames: int, expected: list[list[int]]
+def _assert_valid_ome_zarr(
+    case: AcquisitionSettings, expected: list[np.ndarray]
 ) -> None:
-    """A stream stopped mid-timepoint is padded with zero frames up to a full one."""
-    bf_reader = pytest.importorskip("tests._bf_reader")
-
-    settings = AcquisitionSettings(
-        root_path=tmp_path / "test.ome.tiff",
-        dimensions=[
-            *dims,
-            Dimension(name="y", count=8, type="space"),
-            Dimension(name="x", count=8, type="space"),
-        ],
-        dtype="uint16",
-    )
-    with create_stream(settings) as stream:
-        for i in range(n_frames):
-            stream.append(np.full((8, 8), i + 1, dtype="uint16"))
-
-    path = sorted(Path(tmp_path).rglob("*.ome.tiff"))[0]
-    _, series = bf_reader.read_series_with_bioformats(str(path))
-    assert [[int(plane.max()) for plane in planes] for planes in series] == expected
-
-
-def _assert_valid_ome_zarr(case: AcquisitionSettings) -> None:
     root = Path(case.output_path)
     group = yaozarrs.validate_zarr_store(root)
     ome_meta = group.ome_metadata()
@@ -641,10 +516,12 @@ def _assert_valid_ome_zarr(case: AcquisitionSettings) -> None:
         group = yaozarrs.open_group(path)
         assert isinstance(group.ome_metadata(), v05.Image)
         data = _extract_zarr(group, path / "0")
-        _assert_array_valid(data, dims, case.dtype, i)
+        _assert_array_valid(data, dims, expected[i])
 
 
-def _assert_valid_scratch(case: AcquisitionSettings) -> None:
+def _assert_valid_scratch(
+    case: AcquisitionSettings, expected: list[np.ndarray]
+) -> None:
     root = Path(case.output_path)
     manifest = json.loads((root / "manifest.json").read_text())
 
@@ -652,100 +529,29 @@ def _assert_valid_scratch(case: AcquisitionSettings) -> None:
     assert manifest["dtype"] == case.dtype
     assert len(manifest["position_shapes"]) == len(case.positions)
 
-    dims = case.array_storage_dimensions
-    expected_shape = tuple(d.count or UNBOUNDED_FRAME_COUNT for d in dims)
-
-    for i in range(len(case.positions)):
+    for i, array in enumerate(expected):
         data = read_array_data(root, position_index=i)
-        assert data.shape == expected_shape
-        assert data.dtype == np.dtype(case.dtype)
-        storage_names = [d.name for d in dims[:-2]]
-        validate_encoded_frame_values(data, storage_names, i)
+        assert_frames_equal(data, array, f"position {i}")
 
 
 def test_skip_frames(tmp_path: Path, any_backend: str) -> None:
-    """Test frame skipping with OMEStream.skip()."""
-    root_path = tmp_path / f"skip_test{BACKEND_TO_EXT[any_backend]}"
-    settings = AcquisitionSettings(
-        root_path=str(root_path),
-        dimensions=[
-            D(name="t", count=10, type="time"),
-            D(name="c", count=2, type="channel"),
-            D(name="y", count=32, chunk_size=32, type="space"),
-            D(name="x", count=32, chunk_size=32, type="space"),
-        ],
-        dtype="uint16",
-        format=any_backend,
-    )
+    """Skipped frames read back as zeros, and later frames keep their place."""
+    root_path = tmp_path / f"skip_test{EXT[any_backend]}"
+    settings = new_settings(root_path, any_backend, t=10, c=2)
+    skip = {2, 3, 5}  # all of t=1 (in one call), then (t=2, c=1)
+    write_frames(settings, skip=skip)
 
-    frame_shape = (32, 32)
-    frame_value = np.arange(32 * 32, dtype="uint16").reshape(frame_shape)
-
-    with create_stream(settings) as stream:
-        # Write frames with some skips interspersed
-        stream.append(frame_value * 1)  # t=0, c=0
-        stream.append(frame_value * 2)  # t=0, c=1
-        stream.skip(frames=2)  # Skip t=1 (both channels = 2 frames)
-        stream.append(frame_value * 3)  # t=2, c=0
-        stream.skip(frames=1)  # t=2, c=1 - skip
-        # Continue with remaining frames (t=3-9, c=0-1 = 14 frames)
-        for _ in range(14):
-            stream.append(frame_value)
-
-    # Verify skipped frames are zeros
-    data = read_array_data(root_path)
-    empty_frame = np.zeros(frame_shape, dtype="uint16")
-
-    # Check written frames
-    np.testing.assert_array_equal(data[0, 0], frame_value * 1)
-    np.testing.assert_array_equal(data[0, 1], frame_value * 2)
-    np.testing.assert_array_equal(data[1, 0], empty_frame)
-    np.testing.assert_array_equal(data[1, 1], empty_frame)
-    np.testing.assert_array_equal(data[2, 0], frame_value * 3)
-    np.testing.assert_array_equal(data[2, 1], empty_frame)
-    for t in range(3, 10):
-        for c in range(2):
-            np.testing.assert_array_equal(data[t, c], frame_value)
+    (expected,) = expected_positions(settings, skip=skip)
+    assert frame_numbers(expected)[:3] == [[0, 1], [None, None], [4, None]]
+    assert_frames_equal(read_array_data(root_path), expected)
 
 
 def test_append_too_many_frames(tmp_path: Path, any_backend: str) -> None:
     """Test that appending more frames than declared raises an error."""
-    settings = AcquisitionSettings(
-        root_path=str(tmp_path / "too_many_frames"),
-        dimensions=[
-            D(name="t", count=3, type="time"),
-            D(name="y", count=32, chunk_size=32, type="space"),
-            D(name="x", count=32, chunk_size=32, type="space"),
-        ],
-        dtype="uint16",
-        format=any_backend,
-    )
-
-    frame_shape = (32, 32)
-    empty_frame = np.zeros(frame_shape, dtype="uint16")
+    settings = new_settings(tmp_path / "too_many_frames", any_backend, t=3)
+    frame = np.zeros((6, 8), dtype="uint16")
     with create_stream(settings) as stream:
-        for _i in range(3):
-            stream.append(empty_frame)
-
+        for _ in range(3):
+            stream.append(frame)
         with pytest.raises(IndexError, match="Cannot append frame: would exceed total"):
-            stream.append(empty_frame)
-
-
-def test_empty_stream(tiff_backend: str, tmp_path: Path) -> None:
-    """Make sure we can create and finalize a stream without appending any frames."""
-    settings = AcquisitionSettings(
-        root_path=str(tmp_path / "empty_stream"),
-        dimensions=[
-            D(name="t", count=5, type="time"),
-            D(name="c", count=2, type="channel"),
-            D(name="y", count=32, chunk_size=32, type="space"),
-            D(name="x", count=32, chunk_size=32, type="space"),
-        ],
-        dtype="uint16",
-        format=tiff_backend,
-    )
-
-    with create_stream(settings):
-        pass
-    # TODO: establish "expected" behavior for empty streams...
-    # should there be no effect on disk? (cleanup all prepared files?)
+            stream.append(frame)

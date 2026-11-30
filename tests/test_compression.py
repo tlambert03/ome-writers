@@ -1,8 +1,7 @@
-"""Tests for compression support across backends."""
+"""Tests for compression in the Zarr backends (TIFF: see `test_tiff_pixels.py`)."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from typing import TYPE_CHECKING, get_args
 
@@ -14,47 +13,7 @@ from ome_writers import AcquisitionSettings, Dimension, _schema, create_stream
 if TYPE_CHECKING:
     from pathlib import Path
 
-TIFF_COMPRESSIONS = get_args(_schema.TiffCompression)
 ZARR_COMPRESSIONS = get_args(_schema.ZarrCompression)
-
-
-@pytest.mark.parametrize("compression", TIFF_COMPRESSIONS)
-def test_tiff_compression(compression: str, tmp_path: Path, tiff_backend: str) -> None:
-    """Test TIFF backend with different compression options."""
-    try:
-        import tifffile
-    except ImportError:
-        pytest.skip("tifffile package is required for TIFF tests")
-
-    if compression == "lzw" and not importlib.util.find_spec("imagecodecs"):
-        pytest.skip("LZW compression requires imagecodecs package")
-
-    settings = AcquisitionSettings(
-        root_path=str(tmp_path / "test.ome.tiff"),
-        dimensions=[
-            Dimension(name="z", count=2, type="space"),
-            Dimension(name="y", count=64, type="space"),
-            Dimension(name="x", count=64, type="space"),
-        ],
-        dtype="uint16",
-        compression=compression,
-        format={"name": "ome-tiff", "backend": tiff_backend},
-    )
-
-    # Write data
-    with create_stream(settings) as stream:
-        for _ in range(2):
-            frame = np.random.randint(0, 1000, (64, 64), dtype="uint16")
-            stream.append(frame)
-
-    # Verify compression in TIFF metadata
-    with tifffile.TiffFile(tmp_path / "test.ome.tiff") as tif:
-        expected_compression = (
-            tifffile.COMPRESSION.LZW
-            if compression == "lzw"
-            else tifffile.COMPRESSION.NONE
-        )
-        assert tif.pages[0].compression == expected_compression
 
 
 @pytest.mark.parametrize("compression", ZARR_COMPRESSIONS)

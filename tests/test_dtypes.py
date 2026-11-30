@@ -9,10 +9,11 @@ import numpy as np
 import pytest
 
 from ome_writers import AcquisitionSettings, Dimension, _stream, create_stream
-from tests._utils import read_array_data, wait_for_frames
+from tests._utils import EXT, read_array_data, wait_until_written
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from types import ModuleType
 
 DTYPES = [
     "bool",
@@ -41,7 +42,6 @@ OME_TIFF_UNSUPPORTED = [
     "complex128",
 ]
 ACQUIRE_ZARR_UNSUPPORTED = ["bool", "float16", "complex64", "complex128"]
-EXT = {b.name: f".{b.format.replace('-', '.')}" for b in _stream.BACKENDS}
 
 
 def _settings(path: Path, dtype: str, backend: str = "auto") -> AcquisitionSettings:
@@ -85,7 +85,7 @@ def test_dtype_roundtrip(tmp_path: Path, any_backend: str, dtype: str) -> None:
         for frame in data:
             stream.append(frame)
         if any_backend != "acquire-zarr":  # no read-only views
-            wait_for_frames(stream._backend, expected_count=len(data))
+            wait_until_written(stream, len(data))
             live = np.asarray(stream.view(dynamic_shape=False))
             assert live.dtype == data.dtype
             np.testing.assert_array_equal(live, data)
@@ -142,17 +142,16 @@ def test_omero_window_by_dtype(
 @pytest.mark.parametrize(
     "dtype", [d for d in DTYPES if d not in OME_TIFF_UNSUPPORTED], ids=str
 )
-def test_bioformats_reads_dtype(tmp_path: Path, dtype: str) -> None:
-    bf_reader = pytest.importorskip("tests._bf_reader")
+def test_bioformats_reads_dtype(tmp_path: Path, bf: ModuleType, dtype: str) -> None:
     path = tmp_path / "out.ome.tiff"
     data = _frames(dtype)
     with create_stream(_settings(path, dtype, "tifffile")) as stream:
         for frame in data:
             stream.append(frame)
 
-    _, (series,) = bf_reader.read_series_with_bioformats(str(path))
+    _, (series,) = bf.read_series_with_bioformats(str(path))
     assert series.dtype == data.dtype
-    np.testing.assert_array_equal(series, data)
+    np.testing.assert_array_equal(series[0, :, 0], data)  # (TCZYX)
 
 
 @pytest.mark.parametrize("dtype", ["datetime64[ns]", "timedelta64[s]", "object"])
